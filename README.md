@@ -175,6 +175,10 @@ draft ──issue──→ issued ⇄ paid        (paid once the payments cover 
   no standing payments; the number stays used.
 - `billing_summary(clinic, from, to)` gives money collected (by method),
   billed, and outstanding.
+- `clinic_report(clinic, from, to)` (`20261102120000_clinic_report`) is the
+  admin app's Reports page: visits by status, per day, per doctor and per
+  service, new patients, and the same billed/paid figures as the ledger.
+  Admins only; at most a year at a time.
 
 The front desk and admins bill (`private.can_bill`); doctors read. A patient
 reads their own bills once issued, never drafts. These are **statements of

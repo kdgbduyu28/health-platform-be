@@ -1172,6 +1172,41 @@ expect_err_msg "a doctor cannot read the ledger" \
 expect_err_msg "…nor another clinic's admin" \
   "begin; $bright select public.ledger_entries('$DENTAL', current_date, current_date);" "front desk and admins"
 
+print "\n── Reports ────────────────────────────────────────────────────"
+REPORT="public.clinic_report('$DENTAL', current_date - 1, current_date + 1)"
+expect_eq "a report's money agrees with the ledger" \
+  "begin; $LEDGER_DAY $dtadmin select r->>'billed' || '/' || (r->>'paid') || '/' || (r->>'bill_count')
+   from $REPORT r; rollback;" "1500.00/500.00/1"
+expect_eq "…and splits it by service and by doctor" \
+  "begin; $LEDGER_DAY $dtadmin
+   select (select e->>'amount' from jsonb_array_elements(r->'by_service') e where e->>'name' = 'Root Canal') || '/'
+       || (select e->>'billed' from jsonb_array_elements(r->'by_doctor') e where e->>'doctor_id' = '$DR_SANTOS')
+   from $REPORT r; rollback;" "1500.00/1500.00"
+expect_eq "one row per day, with the day's payments" \
+  "begin; $LEDGER_DAY $dtadmin select jsonb_array_length(r->'by_day') || '/'
+       || (select e->>'paid' from jsonb_array_elements(r->'by_day') e where (e->>'day')::date = current_date)
+   from $REPORT r; rollback;" "3/500.00"
+expect_eq "a visit counts on the day it is booked for, by status" \
+  "begin; $HERE_V $dtadmin select r->'visits'->'by_status'->>'arrived'
+   from public.clinic_report('$DENTAL', '$MON', '$MON') r; rollback;" "1"
+expect_eq "a completed visit counts for its doctor and its service" \
+  "begin; $NEWV $asst update public.appointments set status='arrived' where id='$V1'; $COMPLETE $dtadmin
+   select (select e->>'completed' from jsonb_array_elements(r->'by_doctor') e where e->>'doctor_id' = '$DR_SANTOS') || '/'
+       || (select e->>'completed' from jsonb_array_elements(r->'by_service') e where e->>'name' = 'Root Canal')
+   from public.clinic_report('$DENTAL', '$MON', '$MON') r; rollback;" "1/1"
+OPENED=$(trim "$(psql $CONN -c "select count(*) from public.patients where clinic_id = '$DENTAL'
+  and (created_at at time zone 'Asia/Manila')::date between current_date - 1 and current_date + 1;")")
+expect_eq "new patients are the charts opened in the range" \
+  "begin; $dtadmin select r->>'new_patients' from $REPORT r; rollback;" "$OPENED"
+expect_err_msg "the front desk cannot read reports" \
+  "begin; $asst select $REPORT;" "Only an admin"
+expect_err_msg "…nor a doctor" \
+  "begin; $doc select $REPORT;" "Only an admin"
+expect_err_msg "…nor another clinic's admin" \
+  "begin; $bright select $REPORT;" "Only an admin"
+expect_err_msg "at most a year at a time" \
+  "begin; $dtadmin select public.clinic_report('$DENTAL', current_date - 400, current_date);" "at most a year"
+
 print "\n── Notifications ──────────────────────────────────────────────"
 FRONT_DESK=$(trim "$(psql $CONN -c "select count(*) from public.clinic_memberships where clinic_id='$DENTAL' and role in ('assistant','admin');")")
 N="public.notifications"
