@@ -1207,6 +1207,58 @@ expect_err_msg "…nor another clinic's admin" \
 expect_err_msg "at most a year at a time" \
   "begin; $dtadmin select public.clinic_report('$DENTAL', current_date - 400, current_date);" "at most a year"
 
+print "\n── Prescriptions ──────────────────────────────────────────────"
+AMOX='[{"drug":"Amoxicillin","strength":"500 mg","form":"capsule","quantity":21,"sig":"1 capsule 3x a day for 7 days"}]'
+rx() { print -r -- "insert into public.prescriptions (clinic_id,patient_id,doctor_id,items) values ('$DENTAL','$PT_JUAN','$DR_SANTOS','$1');" }
+RX=$(rx "$AMOX")
+RXID="(select id from public.prescriptions)"
+expect_eq "a doctor writes one, in their own name, stamped by the server" \
+  "begin; $doc $RX reset role; select (created_by = '$DOC_AUTH') || '/' || (issued_at = now()) || '/' || (items->0->>'drug')
+   from public.prescriptions; rollback;" "true/true/Amoxicillin"
+expect_err "…not in another doctor's name" \
+  "begin; $doc insert into public.prescriptions (clinic_id,patient_id,doctor_id,items)
+   values ('$DENTAL','$PT_JUAN','$DR_REYES','$AMOX');"
+expect_err "an admin off the roster cannot write one" "begin; $dtadmin $RX"
+expect_err "nor can the front desk" "begin; $asst $RX"
+expect_err "nor the patient" "begin; $juan $RX"
+expect_err "…nor another clinic" "begin; $bright $RX"
+expect_err "a medicine needs its instructions" "begin; $doc $(rx '[{"drug":"Amoxicillin"}]')"
+expect_err "…and a generic name" "begin; $doc $(rx '[{"drug":" ","sig":"once a day"}]')"
+expect_err "…a whole quantity" "begin; $doc $(rx '[{"drug":"Paracetamol","sig":"as needed","quantity":2.5}]')"
+expect_err "…and nothing but the known fields" "begin; $doc $(rx '[{"drug":"Paracetamol","sig":"as needed","price":5}]')"
+expect_err "at least one medicine" "begin; $doc $(rx '[]')"
+expect_err_msg "a visit on it must be the patient's" \
+  "begin; $NEWV update public.appointments set patient_id='$PT_MARIA' where id='$V1';
+   $doc insert into public.prescriptions (clinic_id,patient_id,doctor_id,appointment_id,items)
+   values ('$DENTAL','$PT_JUAN','$DR_SANTOS','$V1','$AMOX');" "not this patient"
+expect_eq "the patient reads their own" "begin; $doc $RX $juan select count(*) from public.prescriptions; rollback;" 1
+expect_eq "…and is told" \
+  "begin; $doc $RX reset role; select title from public.notifications
+   where profile_id='$JUAN_AUTH' and kind='prescription_written'; rollback;" "You have a new prescription"
+expect_eq "the front desk does not read them" "begin; $doc $RX $asst select count(*) from public.prescriptions; rollback;" 0
+expect_eq "…nor does another clinic" "begin; $doc $RX $bright select count(*) from public.prescriptions; rollback;" 0
+expect_eq "an admin does" "begin; $doc $RX $dtadmin select count(*) from public.prescriptions; rollback;" 1
+expect_err "nobody edits one" "begin; $doc $RX $dtadmin update public.prescriptions set notes='changed';"
+expect_err "…or deletes one" "begin; $doc $RX $dtadmin delete from public.prescriptions;"
+expect_err_msg "voiding needs a reason" \
+  "begin; $doc $RX select public.void_prescription($RXID, ' ');" "Say why"
+expect_eq "its doctor voids it, and the patient no longer sees it" \
+  "begin; $doc $RX do \$\$ begin perform public.void_prescription($RXID, 'Wrong dose'); end \$\$;
+   $juan select count(*) from public.prescriptions; rollback;" 0
+expect_eq "an admin may void one too" \
+  "begin; $doc $RX $dtadmin do \$\$ begin perform public.void_prescription($RXID, 'Duplicate'); end \$\$;
+   select void_reason from public.prescriptions; rollback;" "Duplicate"
+expect_err_msg "the front desk cannot void one" \
+  "begin; $doc $RX $asst select public.void_prescription((select id from public.prescriptions limit 1), 'x');" "not found"
+expect_eq "writing one is in the audit log" \
+  "begin; $doc $RX reset role; select count(*) from public.audit_log where table_name='prescriptions'; rollback;" 1
+expect_eq "a doctor fills in their own licence numbers" \
+  "begin; $doc update public.doctors set prc_license_no='0123456', ptr_no='PTR 98765' where id='$DR_SANTOS';
+   reset role; select prc_license_no || '/' || ptr_no from public.doctors where id='$DR_SANTOS'; rollback;" "0123456/PTR 98765"
+expect_ok "a patient may mute prescription notices" \
+  "begin; $juan insert into public.notification_mutes (profile_id, app, kind)
+   values ('$JUAN_AUTH', 'patient', 'prescription_written'); rollback;"
+
 print "\n── Notifications ──────────────────────────────────────────────"
 FRONT_DESK=$(trim "$(psql $CONN -c "select count(*) from public.clinic_memberships where clinic_id='$DENTAL' and role in ('assistant','admin');")")
 N="public.notifications"
