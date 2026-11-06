@@ -179,6 +179,16 @@ draft ──issue──→ issued ⇄ paid        (paid once the payments cover 
   admin app's Reports page: visits by status, per day, per doctor and per
   service, new patients, and the same billed/paid figures as the ledger.
   Admins only; at most a year at a time.
+- **Treatment estimates** (`20261106120000_treatment_estimates`): a priced
+  quote, usually from the chart's planned work. Doctors, admins and the front
+  desk write a draft; `send_estimate` locks it and tells the patient, who
+  accepts or declines (`decide_estimate`; staff may record it for them);
+  `estimate_to_invoice` turns an accepted one into a draft bill with the same
+  lines, once. `void_estimate` needs a reason.
+- **Prescriptions** (`20261102120100_prescriptions`): written by the
+  prescribing doctor in their own name, never edited, voided with a reason;
+  read by clinicians and the patient. Doctors carry PRC/PTR/S2 numbers for
+  the printout.
 
 The front desk and admins bill (`private.can_bill`); doctors read. A patient
 reads their own bills once issued, never drafts. These are **statements of
