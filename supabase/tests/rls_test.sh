@@ -1255,6 +1255,72 @@ expect_eq "writing one is in the audit log" \
 expect_eq "a doctor fills in their own licence numbers" \
   "begin; $doc update public.doctors set prc_license_no='0123456', ptr_no='PTR 98765' where id='$DR_SANTOS';
    reset role; select prc_license_no || '/' || ptr_no from public.doctors where id='$DR_SANTOS'; rollback;" "0123456/PTR 98765"
+print "\n── Treatment estimates ────────────────────────────────────────"
+E1='7e000000-0000-0000-0000-000000000001'
+EST="insert into public.treatment_estimates (id,clinic_id,patient_id,title) values ('$E1','$DENTAL','$PT_JUAN','Crown');
+     insert into public.estimate_items (estimate_id,clinic_id,description,quantity,unit_price) values ('$E1','$DENTAL','Crown, tooth 36',1,8000);"
+SENT="$asst $EST do \$\$ begin perform public.send_estimate('$E1'); end \$\$;"
+expect_eq "the front desk writes a draft; its total follows its lines" \
+  "begin; $asst $EST select status || '/' || total from public.treatment_estimates; rollback;" "draft/8000.00"
+expect_eq "the patient does not see a draft" "begin; $asst $EST $juan select count(*) from public.treatment_estimates; rollback;" 0
+expect_eq "sent, the patient sees it and is told" \
+  "begin; $SENT $juan select count(*) || '/' || (select count(*) from public.estimate_items) from public.treatment_estimates; rollback;" "1/1"
+expect_eq "…with a notification" \
+  "begin; $SENT reset role; select count(*) from public.notifications where profile_id='$JUAN_AUTH' and kind='estimate_sent'; rollback;" 1
+expect_err "a sent estimate's lines are locked" \
+  "begin; $SENT update public.estimate_items set unit_price = 1;"
+expect_err "a client cannot set the status itself" \
+  "begin; $asst $EST update public.treatment_estimates set status='accepted';"
+expect_eq "the patient accepts it" \
+  "begin; $SENT $juan do \$\$ begin perform public.decide_estimate('$E1', true); end \$\$;
+   reset role; select status from public.treatment_estimates; rollback;" "accepted"
+expect_eq "an accepted estimate becomes a draft bill with its lines" \
+  "begin; $SENT $juan do \$\$ begin perform public.decide_estimate('$E1', true); end \$\$;
+   $asst do \$\$ begin perform public.estimate_to_invoice('$E1'); end \$\$;
+   reset role; select v.status || '/' || v.total from public.invoices v
+   join public.treatment_estimates e on e.invoice_id = v.id; rollback;" "draft/8000.00"
+expect_err_msg "…only once" \
+  "begin; $SENT $juan do \$\$ begin perform public.decide_estimate('$E1', true); end \$\$;
+   $asst do \$\$ begin perform public.estimate_to_invoice('$E1'); end \$\$;
+   select public.estimate_to_invoice('$E1');" "already been billed"
+expect_err_msg "a doctor does not bill one" \
+  "begin; $SENT $juan do \$\$ begin perform public.decide_estimate('$E1', true); end \$\$;
+   $doc select public.estimate_to_invoice('$E1');" "not found"
+expect_eq "another clinic sees none" "begin; $SENT $bright select count(*) from public.treatment_estimates; rollback;" 0
+
+print "\n── Chart attachments ──────────────────────────────────────────"
+FILE="insert into public.chart_attachments (clinic_id,patient_id,kind,storage_path,file_name,mime_type,size_bytes)
+      values ('$DENTAL','$PT_JUAN','xray','$DENTAL/$PT_JUAN/a.jpg','a.jpg','image/jpeg',1000);"
+expect_eq "a doctor adds an x-ray, as themselves" \
+  "begin; $doc $FILE reset role; select (created_by = '$DOC_AUTH') from public.chart_attachments; rollback;" "t"
+expect_err "…only under the chart's own path" \
+  "begin; $doc insert into public.chart_attachments (clinic_id,patient_id,storage_path,file_name,mime_type,size_bytes)
+   values ('$DENTAL','$PT_JUAN','$BRIGHT/$PT_JUAN/a.jpg','a.jpg','image/jpeg',1000);"
+expect_err "the front desk cannot add one" "begin; $asst $FILE"
+expect_eq "…nor see one" "begin; $doc $FILE $asst select count(*) from public.chart_attachments; rollback;" 0
+expect_eq "the patient sees it only once shared" \
+  "begin; $doc $FILE $juan select count(*) from public.chart_attachments; rollback;" 0
+expect_eq "…and then does" \
+  "begin; $doc $FILE update public.chart_attachments set shared_with_patient = true;
+   $juan select count(*) from public.chart_attachments; rollback;" 1
+expect_err "where a file lives never changes" \
+  "begin; $doc $FILE update public.chart_attachments set storage_path='$DENTAL/$PT_JUAN/b.jpg';"
+expect_eq "the file follows its row: hidden from the patient until shared" \
+  "begin; $doc $FILE reset role; insert into storage.objects (bucket_id,name) values ('chart-files','$DENTAL/$PT_JUAN/a.jpg');
+   $juan select count(*) from storage.objects; rollback;" 0
+expect_eq "…readable by the doctor" \
+  "begin; $doc $FILE reset role; insert into storage.objects (bucket_id,name) values ('chart-files','$DENTAL/$PT_JUAN/a.jpg');
+   $doc select count(*) from storage.objects; rollback;" 1
+
+print "\n── Recall reminders ───────────────────────────────────────────"
+expect_eq "the front desk can count who is due" \
+  "begin; $asst select public.send_recall_reminders('$DENTAL', true) >= 0; rollback;" "t"
+expect_eq "sending reminds them once in 30 days" \
+  "begin; $asst do \$\$ begin perform public.send_recall_reminders('$DENTAL'); end \$\$;
+   select public.send_recall_reminders('$DENTAL', true); rollback;" 0
+expect_err_msg "a doctor cannot send them" \
+  "begin; $doc select public.send_recall_reminders('$DENTAL', true);" "front desk and admins"
+
 expect_ok "a patient may mute prescription notices" \
   "begin; $juan insert into public.notification_mutes (profile_id, app, kind)
    values ('$JUAN_AUTH', 'patient', 'prescription_written'); rollback;"
