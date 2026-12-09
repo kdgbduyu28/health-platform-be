@@ -2346,6 +2346,35 @@ expect_err "nobody writes one directly" \
 expect_err "…or rewrites one" \
   "$newbie update public.policy_acknowledgements set acknowledged_at = now() - interval '1 year';"
 
+print "\n── Client error reports ───────────────────────────────────────"
+expect_eq "a signed-in app reports an error, path without its query string" \
+  "begin; $juan select public.report_client_error('patient', 'boom', 'at x', '/d-touch/home?code=secret#frag', '1.2.3', 'UA');
+   reset role; select app || '|' || message || '|' || path || '|' || (user_id = '$JUAN_AUTH')
+   from private.client_errors; rollback;" \
+  $'\npatient|boom|/d-touch/home|true'
+expect_eq "…and so can the signed-out sign-in screen" \
+  "begin; $anon select public.report_client_error('admin', 'boom');
+   reset role; select count(*) || '|' || count(user_id) from private.client_errors; rollback;" \
+  $'\n1|0'
+expect_eq "a report from no known app, or with no message, is dropped" \
+  "begin; $anon select public.report_client_error('hacker', 'boom');
+   select public.report_client_error('patient', '   ');
+   reset role; select count(*) from private.client_errors; rollback;" \
+  $'\n\n0'
+expect_eq "a long message is cut, not refused" \
+  "begin; $anon select public.report_client_error('doctor', repeat('x', 5000), repeat('y', 9000));
+   reset role; select length(message) || '|' || length(stack) from private.client_errors; rollback;" \
+  $'\n1000|4000'
+expect_eq "past 500 in an hour, more are not stored" \
+  "begin; insert into private.client_errors (app, message) select 'patient', 'old' from generate_series(1, 500);
+   $anon select public.report_client_error('patient', 'one too many');
+   reset role; select count(*) from private.client_errors; rollback;" \
+  $'\n500'
+expect_err "nobody reads the reports through the API" \
+  "$juan select count(*) from private.client_errors;"
+expect_err "…or writes them directly" \
+  "$anon insert into private.client_errors (app, message) values ('patient', 'x');"
+
 print "\n── RLS coverage ───────────────────────────────────────────────"
 expect_eq "no public table left without RLS" \
   "select count(*) from pg_tables t

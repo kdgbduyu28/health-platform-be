@@ -1,0 +1,95 @@
+# Nightly backup of the live database.
+#
+# Dumps the clinics' data, checks the dump can be read back, encrypts it to
+# the key in supabase/backup-recipient.txt, and keeps it as a workflow
+# artifact for 30 days. This repository is public, so nothing leaves the
+# runner unencrypted: only the holder of the matching private key (kept off
+# GitHub, in the owner's password manager) can open a backup. The dump is
+# never printed to the log.
+#
+# Needs one repository secret:
+#   DATABASE_URL  the Supabase *session pooler* connection string
+#                 (Dashboard → Connect → Session pooler; GitHub's runners
+#                 cannot reach the direct, IPv6-only host). Includes the
+#                 database password.
+#
+# Not included: files in Storage (x-rays, photos, documents). Their rows are
+# in the dump; the files themselves are not.
+#
+# To restore, see docs/backups.md.
+
+name: Database backup
+
+on:
+  schedule:
+    # 02:00 in Manila, when no clinic is open.
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: database-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pg_dump 17 and age
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17 age >/dev/null
+
+      - name: Dump, check and encrypt
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DATABASE_URL:-}" ]]; then
+            echo "::error::The DATABASE_URL secret is not set; see the top of this file."
+            exit 1
+          fi
+          umask 077
+          work="$RUNNER_TEMP/backup"
+          mkdir -p "$work" out
+          stamp="$(date -u +%Y-%m-%dT%H%MZ)"
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+
+          /usr/lib/postgresql/17/bin/pg_dump "$DATABASE_URL" \
+            --format=custom --compress=9 --no-owner --no-privileges \
+            --schema=public --schema=private --schema=auth --schema=storage \
+            --file="$work/health-platform.dump"
+
+          # A dump that cannot be listed cannot be restored: fail now, while
+          # yesterday's backup still exists.
+          /usr/lib/postgresql/17/bin/pg_restore --list "$work/health-platform.dump" > "$work/toc.txt"
+          tables=$(grep -c " TABLE DATA " "$work/toc.txt" || true)
+          size=$(stat -c %s "$work/health-platform.dump")
+          echo "Dump: $size bytes, $tables tables with data."
+          if (( tables < 20 )); then
+            echo "::error::Only $tables tables with data in the dump; refusing to keep it."
+            exit 1
+          fi
+
+          age --encrypt --recipients-file supabase/backup-recipient.txt \
+            --output "out/health-platform-$stamp.dump.age" "$work/health-platform.dump"
+          rm -rf "$work"
+
+      - name: Keep for 30 days
+        uses: actions/upload-artifact@v4
+        with:
+          name: health-platform-db-${{ env.STAMP }}
+          path: out/*.dump.age
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0
