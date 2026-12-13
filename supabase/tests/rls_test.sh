@@ -2375,6 +2375,53 @@ expect_err "nobody reads the reports through the API" \
 expect_err "…or writes them directly" \
   "$anon insert into private.client_errors (app, message) values ('patient', 'x');"
 
+print "\n── Two-step sign-in ───────────────────────────────────────────"
+expect_eq "with an authenticator, a password-only session sees nothing" \
+  "begin; insert into auth.mfa_factors (user_id, status) values ('$JUAN_AUTH', 'verified');
+   $juan select count(*) from public.patients; rollback;" 0
+expect_eq "…and after the code check, everything it saw before" \
+  "begin; insert into auth.mfa_factors (user_id, status) values ('$JUAN_AUTH', 'verified');
+   $juan set request.jwt.claim.aal = 'aal2'; select count(*) from public.patients; rollback;" 3
+expect_eq "an authenticator never confirmed changes nothing" \
+  "begin; insert into auth.mfa_factors (user_id, status) values ('$JUAN_AUTH', 'unverified');
+   $juan select count(*) from public.patients; rollback;" 3
+expect_err "the API refuses a password-only session of such an account" \
+  "begin; insert into auth.mfa_factors (user_id, status) values ('$DOC_AUTH', 'verified');
+   $doc select public.check_request(); rollback;"
+expect_eq "…but lets it report a crash" \
+  "begin; insert into auth.mfa_factors (user_id, status) values ('$DOC_AUTH', 'verified');
+   $doc set request.path = '/rpc/report_client_error';
+   select 'ok' from (select public.check_request()) x; rollback;" ok
+expect_eq "an account without an authenticator passes the API check" \
+  "$doc select 'ok' from (select public.check_request()) x;" ok
+expect_eq "so do visitors who are not signed in" \
+  "$anon select 'ok' from (select public.check_request()) x;" ok
+
+print "\n── Problem reports ────────────────────────────────────────────"
+expect_err "only the platform operator reads them" \
+  "$doc select count(*) from public.recent_client_errors();"
+expect_eq "anyone else is told there are none new" \
+  "begin; insert into private.client_errors (app, message) values ('doctor', 'boom');
+   $doc select public.new_client_error_count(); rollback;" 0
+expect_eq "the operator reads them, with who was signed in, marked new" \
+  "begin; insert into private.platform_operators (profile_id) values ('$DT_ADMIN_AUTH');
+   insert into private.client_errors (app, message, user_id) values ('doctor', 'boom', '$DOC_AUTH');
+   $dtadmin select count(*) || '|' || bool_and(is_new) || '|' || bool_and(user_email is not null)
+     from public.recent_client_errors(); rollback;" '1|true|true'
+expect_eq "marking them seen clears the count" \
+  "begin; insert into private.platform_operators (profile_id) values ('$DT_ADMIN_AUTH');
+   insert into private.client_errors (app, message) values ('doctor', 'boom');
+   $dtadmin select public.mark_client_errors_seen((select max(id) from public.recent_client_errors()));
+   select public.new_client_error_count(); rollback;" $'\n0'
+expect_eq "the daily digest tells the operator in the admin app" \
+  "begin; insert into private.platform_operators (profile_id) values ('$DT_ADMIN_AUTH');
+   insert into private.client_errors (app, message) values ('doctor', 'boom');
+   select private.notify_problem_reports();
+   select count(*) from public.notifications
+    where profile_id = '$DT_ADMIN_AUTH' and kind = 'problem_reports' and app = 'admin'; rollback;" $'\n1'
+expect_err "nobody makes themselves an operator" \
+  "$dtadmin insert into private.platform_operators (profile_id) values ('$DT_ADMIN_AUTH');"
+
 print "\n── RLS coverage ───────────────────────────────────────────────"
 expect_eq "no public table left without RLS" \
   "select count(*) from pg_tables t

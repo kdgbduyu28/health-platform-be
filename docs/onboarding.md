@@ -209,3 +209,41 @@ by design. Update `clinics` as the service role.
 Until suspension is implemented properly, removing access means deleting the
 clinic's `clinic_memberships` rows (staff) as the service role. Patients keep
 read access to their own records, which is usually what you want.
+
+## Two-step sign-in
+
+Anyone can turn on two-step sign-in in **Settings → Security** with an
+authenticator app. Ask every clinic's staff to do so: their accounts can see
+patients' records. Once an account has a verified authenticator, the database
+refuses that account's password-only sessions everywhere: the API, realtime and
+chart files (migration `20261213120000_mfa_and_problem_reports`).
+
+**Lost phone.** Make sure it really is them first: a call to the number the
+clinic has on file, or a message from the clinic admin. Then remove their
+authenticators, and they sign in with only a password until they set up a new
+one:
+
+```sql
+delete from auth.mfa_factors
+ where user_id = (select id from auth.users where email = 'person@example.com');
+```
+
+**If the API refuses everyone** right after this migration is applied (the
+pre-request check failing), take the check off at once and investigate:
+
+```sql
+alter role authenticator reset pgrst.db_pre_request;
+notify pgrst, 'reload config';
+```
+
+## Problem reports
+
+Crashes in the apps land in `private.client_errors`. Accounts listed in
+`private.platform_operators` read them in **Settings → Reported problems** (any
+staff app), and get a notice in the admin app each morning when there are new
+ones. To make an account an operator:
+
+```sql
+insert into private.platform_operators (profile_id)
+select id from auth.users where email = 'operator@example.com';
+```
