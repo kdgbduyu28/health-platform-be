@@ -432,3 +432,8 @@ verify_jwt = false
 # credential.
 [functions.calendar-feed]
 verify_jwt = false
+
+# Called by the database over pg_net with a shared secret (x-sms-secret), not
+# by a signed-in user, so there is no JWT to verify.
+[functions.send-sms]
+verify_jwt = false

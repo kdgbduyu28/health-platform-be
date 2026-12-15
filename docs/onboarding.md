@@ -248,6 +248,19 @@ insert into private.platform_operators (profile_id)
 select id from auth.users where email = 'operator@example.com';
 ```
 
+## Platform Edge Functions
+
+Once per platform, not per clinic. There are three, each with its JWT check
+turned off in `supabase/config.toml` (the database calls `send-push` and
+`send-sms` with a shared secret; calendar apps cannot sign in to
+`calendar-feed`):
+
+```bash
+supabase functions deploy send-push --use-api      # Web Push (README, "Push notifications")
+supabase functions deploy calendar-feed --use-api  # calendar subscriptions (README, "Calendar feed")
+supabase functions deploy send-sms --use-api       # text messages (below)
+```
+
 ## Text messages (Semaphore)
 
 Text reminders and booking codes go out through [Semaphore](https://semaphore.co),
@@ -263,7 +276,7 @@ is marked failed with "Text messages are not set up on this platform yet."
 
    ```bash
    supabase secrets set SEMAPHORE_API_KEY=… SMS_WEBHOOK_SECRET=… SEMAPHORE_SENDER_NAME=DTOUCH
-   supabase functions deploy send-sms --no-verify-jwt
+   supabase functions deploy send-sms --use-api   # config.toml sets verify_jwt = false
    ```
 
 3. Tell the database where to post, in the SQL editor:

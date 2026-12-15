@@ -1,12 +1,14 @@
 # health-platform-be
 
-Supabase backend for [health-platform-fe](../health-platform-fe) — a Flutter
-Melos workspace with four apps (patient, doctor, assistant, admin) serving any
-number of clinics.
+Supabase backend for [health-platform-fe](../health-platform-fe) — an npm
+workspace of four Expo / React Native for Web apps (patient, doctor, assistant,
+admin) serving any number of clinics. The apps are built for the web and
+deployed to Cloudflare Pages, one Pages project each (`rowphpatient`,
+`rowphdoctor`, `rowphassistant`, `rowphadmin`, served at `<project>.pages.dev`).
 
 There is no custom server. This repo is the database: schema migrations, Row
-Level Security policies, a handful of database functions, and seed data. The
-apps talk to Supabase directly through `supabase_flutter`.
+Level Security policies, database functions, three Edge Functions, and seed
+data. The apps talk to Supabase directly through `@supabase/supabase-js`.
 
 ## One project, four apps, many clinics
 
@@ -59,9 +61,11 @@ supabase/
     20260925120100_patient_search.sql         search_patients: paged directory
     20260926120000_calendar_feed.sql          private iCalendar feed tokens
     20260927120000_patient_intake.sql         information form, register_patient, staff PIN
+    …                                         later ones: each file's header says what it adds
   functions/
     send-push/index.ts                        Web Push delivery (Edge Function)
     calendar-feed/                            a patient's visits as iCalendar (Edge Function)
+    send-sms/index.ts                         text messages through Semaphore (Edge Function)
     .env.example                              the secrets it needs
   seed.sql                                    four demo tenants, re-runnable
   dev/
@@ -480,9 +484,11 @@ CAPTCHA is on.
    Mode *Managed*; hostnames: the four `rowph*.pages.dev` hosts (and any
    custom domain). It gives a site key and a secret key.
 2. **Ship the apps with the site key** — set it as the default of
-   `SupabaseConfig.turnstileSiteKey` in health-platform-fe (or pass
-   `--dart-define=TURNSTILE_SITE_KEY=…`) and deploy all four apps. While
-   CAPTCHA is still off, Supabase ignores the tokens.
+   `turnstileSiteKey` in health-platform-fe's
+   `packages/shared/src/config/supabase_config.ts` (or build with
+   `EXPO_PUBLIC_TURNSTILE_SITE_KEY=…`) and deploy all four apps with
+   `./scripts/release.sh`. While CAPTCHA is still off, Supabase ignores the
+   tokens.
 3. **Turn it on** — *Authentication → Attack Protection → Enable CAPTCHA
    protection*, provider *Turnstile*, paste the secret key.
 
@@ -529,8 +535,9 @@ once per project:
 1. **Secrets for the function.** `supabase/functions/.env` (gitignored; copy
    `.env.example`) holds the VAPID key pair, a contact address, and a shared
    secret. Generate a key pair with `npx web-push generate-vapid-keys` and put
-   its **public** half in the apps too (`SupabaseConfig.vapidPublicKey`, or
-   `--dart-define=VAPID_PUBLIC_KEY=…`). Then:
+   its **public** half in the apps too (`vapidPublicKey` in
+   `packages/shared/src/config/supabase_config.ts`, or
+   `EXPO_PUBLIC_VAPID_PUBLIC_KEY=…` at build time). Then:
 
    ```sh
    supabase secrets set --env-file supabase/functions/.env
@@ -568,6 +575,46 @@ supabase secrets set PATIENT_APP_URL=https://<patient app address>
 `config.toml` turns off its JWT check: calendar apps cannot send one. Check it
 with a token from `select public.my_calendar_feed_token();` run as a patient:
 `curl '…/functions/v1/calendar-feed?token=<token>'` returns `BEGIN:VCALENDAR…`.
+
+### 8. Text messages
+
+`send-sms` sends queued texts through Semaphore. Its secrets, deploy and Vault
+entries are in [docs/onboarding.md](docs/onboarding.md#text-messages-semaphore);
+until they are set, queued texts are marked failed.
+
+### Deploying the Edge Functions
+
+There are three, and `config.toml` turns off the JWT check for each: the
+database calls `send-push` and `send-sms` with a shared secret, and calendar
+apps cannot sign in to `calendar-feed`.
+
+```sh
+supabase functions deploy send-push --use-api
+supabase functions deploy calendar-feed --use-api
+supabase functions deploy send-sms --use-api
+```
+
+### 9. The apps
+
+The front end lives in [health-platform-fe](../health-platform-fe). Each app
+reads its configuration at build time from `EXPO_PUBLIC_*` variables, falling
+back to the defaults in `packages/shared/src/config/supabase_config.ts`:
+
+| Variable | What |
+|---|---|
+| `EXPO_PUBLIC_SUPABASE_URL` | this project's API URL |
+| `EXPO_PUBLIC_SUPABASE_KEY` | its publishable (anon) key |
+| `EXPO_PUBLIC_VAPID_PUBLIC_KEY` | the public half of the Web Push key pair |
+| `EXPO_PUBLIC_TURNSTILE_SITE_KEY` | the Turnstile site key (`off` builds without the check) |
+| `EXPO_PUBLIC_LEGAL_OPERATOR`, `EXPO_PUBLIC_LEGAL_EMAIL` | who the Privacy Policy and Terms name |
+
+```sh
+cd ../health-platform-fe
+npm install
+npm run web:patient              # run one app locally in the browser
+./scripts/release.sh             # build all four for the web, deploy to Cloudflare Pages
+./scripts/release.sh --no-deploy # build only, into apps/<app>/dist
+```
 
 ### Upgrading a project that predates the tenancy migrations
 
