@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install pg_dump 17 and age
         run: |
@@ -87,7 +87,7 @@ jobs:
           rm -rf "$work"
 
       - name: Keep for 30 days
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: health-platform-db-${{ env.STAMP }}
           path: out/*.dump.age
