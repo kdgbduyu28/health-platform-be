@@ -9,3 +9,6 @@ supabase/.env
 .env
 .env.*
 !.env.example
+
+# Secrets and local settings
+.claude/settings.local.json
