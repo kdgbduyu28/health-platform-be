@@ -247,3 +247,56 @@ ones. To make an account an operator:
 insert into private.platform_operators (profile_id)
 select id from auth.users where email = 'operator@example.com';
 ```
+
+## Text messages (Semaphore)
+
+Text reminders and booking codes go out through [Semaphore](https://semaphore.co),
+a Philippine SMS gateway (about ₱0.50 a text; codes use its priority route).
+Nothing is sent until all four steps are done; until then every queued text
+is marked failed with "Text messages are not set up on this platform yet."
+
+1. Create a Semaphore account, load credits, and copy the API key. A sender
+   name (e.g. `DTOUCH`) needs Semaphore's approval; without one texts come
+   from `SEMAPHORE`.
+2. Pick a long random secret (`openssl rand -hex 32`) and set the function's
+   secrets:
+
+   ```bash
+   supabase secrets set SEMAPHORE_API_KEY=… SMS_WEBHOOK_SECRET=… SEMAPHORE_SENDER_NAME=DTOUCH
+   supabase functions deploy send-sms --no-verify-jwt
+   ```
+
+3. Tell the database where to post, in the SQL editor:
+
+   ```sql
+   select vault.create_secret('https://<project-ref>.supabase.co/functions/v1/send-sms', 'sms_function_url');
+   select vault.create_secret('<the same secret as SMS_WEBHOOK_SECRET>', 'sms_webhook_secret');
+   ```
+
+4. The clinic admin turns on **Clinic settings → Text messages → Text
+   reminders** (and, if wanted, **Booking without an account**).
+
+Limits: `clinics.sms_daily_cap` (300 by default) per clinic per day; booking
+codes 3 per number and 40 per clinic per hour. Failed texts are retried every
+10 minutes, three tries in all. Patients stop reminders in their Settings
+(`persons.sms_opt_out`); codes they ask for still come.
+
+## Clinic requires two-step sign-in
+
+**Clinic settings → Staff sign-in → Require two-step sign-in** makes every
+staff member at the clinic pass an authenticator code: until they do, the
+database answers them nothing, and the app shows the set-up screen. Patients
+are not affected. To undo for a clinic that is locked out:
+
+```sql
+update public.clinics set require_staff_mfa = false where slug = '<slug>';
+```
+
+## Privacy requests (RA 10173)
+
+Patients download everything held about them (**Settings → Your data**; the
+download is recorded) and can ask for their account to be deleted. A deletion
+request notifies the clinic's admins, who answer it in **Clinic settings →
+Privacy requests** within 30 days. Marking it done does not delete anything:
+the clinic decides what the law lets it remove, and the operator removes the
+account (Authentication → Users) once the clinic says so.

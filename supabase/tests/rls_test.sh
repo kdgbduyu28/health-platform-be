@@ -33,7 +33,9 @@ expect_err() { local out
 expect_err_msg() { local out
   if out=$(psql $CONN -c "$2" 2>&1); then
     print "FAIL  $1 (expected rejection, but it succeeded)"; ((fail++))
-  else local first=${out%%$'\n'*}
+  # The first ERROR line: earlier statements in a script may print rows.
+  else local -a errs=(${(M)${(f)out}:#ERROR:*}); local first=${errs[1]}
+    [[ -z "$first" ]] && first=${out%%$'\n'*}
     if [[ "$first" == *"$3"* ]]; then print "PASS  $1  [$first]"; ((pass++))
     else print "FAIL  $1  expected an error containing '$3', got '$first'"; ((fail++)); fi
   fi }
@@ -2421,6 +2423,118 @@ expect_eq "the daily digest tells the operator in the admin app" \
     where profile_id = '$DT_ADMIN_AUTH' and kind = 'problem_reports' and app = 'admin'; rollback;" $'\n1'
 expect_err "nobody makes themselves an operator" \
   "$dtadmin insert into private.platform_operators (profile_id) values ('$DT_ADMIN_AUTH');"
+
+print "\n── Text messages ──────────────────────────────────────────────"
+DT_CLINIC='10000000-0000-0000-0000-000000000001'
+DT_DOCTOR='20000000-0000-0000-0000-000000000001'
+expect_eq "Philippine mobiles are recognised, landlines are not" \
+  "select private.ph_mobile('+63 917 123 4567') || '|' || private.ph_mobile('0917-123-4567') || '|'
+          || private.ph_mobile('9171234567') || '|' || coalesce(private.ph_mobile('02 8123 4567'), 'none');" \
+  '09171234567|09171234567|09171234567|none'
+expect_eq "a patient who stopped reminder texts gets none" \
+  "begin; update public.persons set sms_opt_out = true where id = '$PERSON_JUAN';
+   select private.queue_sms('$DT_CLINIC', 'visit_reminder', '09171234567', 'hi', '$PERSON_JUAN') is null; rollback;" t
+expect_eq "a clinic over its daily cap sends no more" \
+  "begin; update public.clinics set sms_daily_cap = 0 where id = '$DT_CLINIC';
+   select private.queue_sms('$DT_CLINIC', 'visit_reminder', '09171234567', 'hi') is null; rollback;" t
+expect_eq "admins see their clinic's reminders but never booking codes" \
+  "begin; select private.queue_sms('$DT_CLINIC', 'visit_reminder', '09171234567', 'hi') is not null;
+   select private.queue_sms('$DT_CLINIC', 'booking_code', '09171234567', '123456') is not null;
+   $dtadmin select string_agg(kind, ',') from public.sms_outbox; rollback;" $'t\nt\nvisit_reminder'
+expect_eq "patients cannot read the outbox" \
+  "begin; select private.queue_sms('$DT_CLINIC', 'visit_reminder', '09171234567', 'hi') is not null;
+   $juan select count(*) from public.sms_outbox; rollback;" $'t\n0'
+expect_err "nobody queues a text through the API" \
+  "$dtadmin insert into public.sms_outbox (clinic_id, kind, phone, body) values ('$DT_CLINIC', 'visit_reminder', '09171234567', 'x');"
+
+print "\n── Booking without an account ─────────────────────────────────"
+# Two weeks out, a Monday at 11:30 Manila: one of Dr Santos's slots.
+GUEST_SLOT="(date_trunc('week', (current_date + 14)::timestamp) + interval '11 hours 30 minutes') at time zone 'Asia/Manila'"
+GUEST_CODE="insert into private.guest_booking_codes (id, clinic_id, phone, code_hash)
+   values ('99999999-0000-0000-0000-000000000001', '$DT_CLINIC', '09170000001',
+           private.hash_pin('99999999-0000-0000-0000-000000000001', '123456'));
+   select set_config('test.svc', (select id::text from public.services
+                   where clinic_id = '$DT_CLINIC' and name = 'Teeth Cleaning'), false) is null;"
+expect_err_msg "off unless the clinic turns it on" \
+  "$anon select public.start_guest_booking('dtouchdental', '09171234567');" 'does not take bookings'
+expect_err_msg "only Philippine mobile numbers get a code" \
+  "begin; update public.clinics set guest_booking = true where id = '$DT_CLINIC';
+   $anon select public.start_guest_booking('dtouchdental', '+1 415 555 0100'); rollback;" 'Philippine mobile number'
+expect_eq "asking for a code texts one" \
+  "begin; update public.clinics set guest_booking = true where id = '$DT_CLINIC';
+   $anon select public.start_guest_booking('dtouchdental', '0917 123 4567');
+   reset role; select count(*) from public.sms_outbox where kind = 'booking_code' and phone = '09171234567'; rollback;" \
+  $'\n1'
+expect_err_msg "a fourth code in an hour is refused" \
+  "begin; update public.clinics set guest_booking = true where id = '$DT_CLINIC';
+   $anon select public.start_guest_booking('dtouchdental', '09171234567');
+   select public.start_guest_booking('dtouchdental', '09171234567');
+   select public.start_guest_booking('dtouchdental', '09171234567');
+   select public.start_guest_booking('dtouchdental', '09171234567'); rollback;" 'Too many codes'
+expect_eq "visitors see a doctor's open times" \
+  "begin; update public.clinics set guest_booking = true where id = '$DT_CLINIC';
+   $anon select count(*) > 0 from public.guest_available_slots('dtouchdental', '$DT_DOCTOR',
+     (current_date + 14 - extract(isodow from current_date + 14)::int + 1)); rollback;" t
+expect_eq "a wrong code books nothing" \
+  "begin; update public.clinics set guest_booking = true where id = '$DT_CLINIC'; $GUEST_CODE
+   $anon select public.confirm_guest_booking('dtouchdental', '09170000001', '000000', 'Guest Person',
+     '$DT_DOCTOR', current_setting('test.svc')::uuid, $GUEST_SLOT) is null; rollback;" $'f\nt'
+expect_eq "the right code files a pending request with a new chart" \
+  "begin; update public.clinics set guest_booking = true where id = '$DT_CLINIC'; $GUEST_CODE
+   $anon select public.confirm_guest_booking('dtouchdental', '0917 000 0001', '123456', 'Guest Person',
+     '$DT_DOCTOR', current_setting('test.svc')::uuid, $GUEST_SLOT) is not null;
+   reset role; select count(*) from public.appointments a
+     join public.patients pt on pt.id = a.patient_id join public.persons pe on pe.id = pt.person_id
+    where pe.full_name = 'Guest Person' and pe.phone = '09170000001' and a.status = 'pending'; rollback;" \
+  $'f\nt\n1'
+expect_err_msg "a booking code works once" \
+  "begin; update public.clinics set guest_booking = true where id = '$DT_CLINIC'; $GUEST_CODE
+   $anon select public.confirm_guest_booking('dtouchdental', '09170000001', '123456', 'Guest Person',
+     '$DT_DOCTOR', current_setting('test.svc')::uuid, $GUEST_SLOT);
+   select public.confirm_guest_booking('dtouchdental', '09170000001', '123456', 'Guest Person',
+     '$DT_DOCTOR', current_setting('test.svc')::uuid, $GUEST_SLOT + interval '30 minutes'); rollback;" 'expired'
+
+print "\n── Clinic requires two-step sign-in ───────────────────────────"
+expect_eq "its staff without an authenticator see nothing" \
+  "begin; update public.clinics set require_staff_mfa = true where id = '$DT_CLINIC';
+   $doc select count(*) from public.patients; rollback;" 0
+expect_eq "…but can still learn what is asked of them" \
+  "begin; update public.clinics set require_staff_mfa = true where id = '$DT_CLINIC';
+   $doc set request.path = '/rpc/my_mfa_requirement';
+   select 'ok' from (select public.check_request()) x; rollback;" ok
+expect_eq "once past the code check they work as before" \
+  "begin; update public.clinics set require_staff_mfa = true where id = '$DT_CLINIC';
+   $doc set request.jwt.claim.aal = 'aal2'; select count(*) > 0 from public.patients; rollback;" t
+expect_eq "its patients are not affected" \
+  "begin; update public.clinics set require_staff_mfa = true where id = '$DT_CLINIC';
+   $juan select count(*) from public.patients; rollback;" 3
+
+print "\n── Privacy requests ───────────────────────────────────────────"
+expect_eq "a patient's download holds their own charts, and is recorded" \
+  "begin; $juan select jsonb_array_length(public.export_my_data() -> 'patients');
+   reset role; select count(*) from public.privacy_requests where kind = 'export' and status = 'done'; rollback;" \
+  $'3\n1'
+expect_eq "a doctor's download holds none of the clinic's patients" \
+  "begin; $doc select jsonb_array_length(public.export_my_data() -> 'appointments'); rollback;" 0
+expect_eq "a deletion request reaches the clinic's admins" \
+  "begin; $juan select 1 from (select public.file_privacy_request('delete', 'please')) x;
+   reset role; select count(*) > 0 from public.notifications where kind = 'privacy_request'; rollback;" \
+  $'1\nt'
+expect_err_msg "…once: a second one while it is open is refused" \
+  "begin; $juan select public.file_privacy_request('delete'); select public.file_privacy_request('delete'); rollback;" 'already with the clinic'
+expect_err_msg "declining needs a reason" \
+  "begin; $juan select public.file_privacy_request('delete'); reset role;
+   $dtadmin select public.resolve_privacy_request((select id from public.privacy_requests where kind = 'delete'), 'declined', null);
+   rollback;" 'Say why'
+expect_eq "the clinic's admin marks it done" \
+  "begin; $juan select 1 from (select public.file_privacy_request('delete')) x; reset role;
+   $dtadmin select public.resolve_privacy_request((select id from public.privacy_requests where kind = 'delete'), 'done', 'Account removed');
+   reset role; select status from public.privacy_requests where kind = 'delete'; rollback;" \
+  $'1\n\ndone'
+expect_err_msg "another patient's admin cannot" \
+  "begin; $juan select public.file_privacy_request('delete'); reset role;
+   $bright select public.resolve_privacy_request((select id from public.privacy_requests where kind = 'delete'), 'done', null);
+   rollback;" 'Only an admin'
 
 print "\n── RLS coverage ───────────────────────────────────────────────"
 expect_eq "no public table left without RLS" \
