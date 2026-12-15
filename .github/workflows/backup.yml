@@ -1,20 +1,22 @@
-# Nightly backup of the live database.
+# Nightly backup of the live database and its Storage files.
 #
 # Dumps the clinics' data, checks the dump can be read back, encrypts it to
 # the key in supabase/backup-recipient.txt, and keeps it as a workflow
-# artifact for 30 days. This repository is public, so nothing leaves the
+# artifact for 30 days. A second job does the same for every file in
+# Storage (x-rays, photos, documents), as one encrypted tar. This repository is public, so nothing leaves the
 # runner unencrypted: only the holder of the matching private key (kept off
 # GitHub, in the owner's password manager) can open a backup. The dump is
 # never printed to the log.
 #
-# Needs one repository secret:
+# Repository secrets:
 #   DATABASE_URL  the Supabase *session pooler* connection string
 #                 (Dashboard → Connect → Session pooler; GitHub's runners
 #                 cannot reach the direct, IPv6-only host). Includes the
 #                 database password.
-#
-# Not included: files in Storage (x-rays, photos, documents). Their rows are
-# in the dump; the files themselves are not.
+#   SUPABASE_URL               https://<project ref>.supabase.co
+#   SUPABASE_SERVICE_ROLE_KEY  Dashboard → Project Settings → API keys →
+#                              service_role (secret). Reads every bucket.
+# Without the last two the Storage job is skipped with a warning.
 #
 # To restore, see docs/backups.md.
 
@@ -95,17 +97,63 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      # A failed backup is easy to miss in the Actions tab: open an issue (or
-      # comment on the one already open) so it lands in the owner's inbox.
+  storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download, archive and encrypt Storage
+        id: files
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SUPABASE_URL:-}" || -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]]; then
+            echo "::warning::SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is not set; Storage files were NOT backed up. See the top of this file."
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq age >/dev/null
+          umask 077
+          work="$RUNNER_TEMP/storage"
+          mkdir -p "$work" out
+          stamp="$(date -u +%Y-%m-%dT%H%MZ)"
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+
+          scripts/backup-storage.sh "$work/files"
+          tar -C "$work/files" -cf "$work/storage.tar" .
+          age --encrypt --recipients-file supabase/backup-recipient.txt \
+            --output "out/health-platform-storage-$stamp.tar.age" "$work/storage.tar"
+          rm -rf "$work"
+
+      - name: Keep for 30 days
+        if: steps.files.outputs.skipped != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: health-platform-storage-${{ env.STAMP }}
+          path: out/*.tar.age
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0
+
+  # A failed backup is easy to miss in the Actions tab: open an issue (or
+  # comment on the one already open) so it lands in the owner's inbox.
+  report:
+    needs: [backup, storage]
+    if: failure()
+    runs-on: ubuntu-24.04
+    steps:
       - name: Report the failure as an issue
-        if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           title="Nightly backup failed"
-          body="The database backup failed on $(date -u +%Y-%m-%d) (UTC): $RUN_URL"
+          body="The nightly backup (database or Storage) failed on $(date -u +%Y-%m-%d) (UTC): $RUN_URL"
           number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
             --search "\"$title\" in:title" --json number,title \
             --jq "map(select(.title == \"$title\")) | first | .number // empty")

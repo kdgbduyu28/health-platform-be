@@ -12,8 +12,13 @@ private key that opens them is **not** in this repository: it is on the
 owner's Mac at `~/.config/health-platform/backup-key.txt` and should also be
 kept in a password manager. Lose it and every backup is unreadable.
 
-Not backed up: the files in Storage (x-rays, photos, documents). Their
-records are in the dump; the files are not.
+The files in Storage (x-rays, photos, documents) are backed up by a second
+job in the same workflow: `scripts/backup-storage.sh` lists every bucket,
+downloads every object with the service role key, and the job tars them as
+`<bucket>/<path>`, encrypts the tar to the same age key, and keeps it as a
+separate artifact (`health-platform-storage-<time>`) for 30 days. If its
+secrets are not set the job is skipped with a warning and only the database
+is backed up.
 
 ## Setting it up
 
@@ -23,6 +28,15 @@ direct host is IPv6-only and GitHub's runners cannot reach it.
 
 ```bash
 gh secret set DATABASE_URL -R kdgbduyu28/health-platform-be
+```
+
+For the Storage files, add the project URL and the service role key
+(Dashboard → Project Settings → API keys → `service_role`). The key bypasses
+row-level security, so keep it nowhere but this secret:
+
+```bash
+gh secret set SUPABASE_URL -R kdgbduyu28/health-platform-be   # https://<ref>.supabase.co
+gh secret set SUPABASE_SERVICE_ROLE_KEY -R kdgbduyu28/health-platform-be
 ```
 
 Then run the workflow once by hand (Actions → Database backup → Run
@@ -70,5 +84,26 @@ GitHub emails the repository owner when a scheduled run fails.
    say), restore into a scratch database and copy the rows you need across,
    rather than restoring over the live data.
 
-5. Delete the decrypted `.dump` file when you are done: it holds every
-   patient's records in the clear.
+5. Storage files: download the `health-platform-storage-<time>` artifact,
+   decrypt and unpack it:
+
+   ```bash
+   age --decrypt -i ~/.config/health-platform/backup-key.txt \
+     -o storage.tar health-platform-storage-<time>.tar.age
+   mkdir storage && tar -C storage -xf storage.tar
+   ```
+
+   Each top-level folder is a bucket. Create the buckets in the new project
+   (the migrations do this), then upload each folder back, for example
+   with the Supabase CLI against the linked project:
+
+   ```bash
+   supabase storage cp -r --experimental storage/<bucket> ss:///<bucket>
+   ```
+
+   The `storage.objects` rows in the dump are not needed for this: the
+   upload creates them.
+
+6. Delete the decrypted `.dump` file when you are done: it holds every
+   patient's records in the clear. The same goes for `storage.tar` and the
+   unpacked `storage` folder.
