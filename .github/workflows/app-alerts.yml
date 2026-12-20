@@ -1,0 +1,40 @@
+# Emails the owner when the live apps report new crashes.
+#
+# Every hour, asks the database how many crash reports are new since the last
+# alert and, if any, opens the issue "Problems reported in the apps" (or
+# comments on the open one). GitHub emails the owner for both.
+#
+# This repository is public: the issue carries counts only. The reports
+# themselves are in the admin app, Settings → Reported problems.
+#
+# Repository secret: DATABASE_URL, the same one backup.yml uses. Until it is
+# set, and until migration 20261220120100 is live, the job passes with a
+# warning. Whether the sites are up at all is checked by the portfolio
+# repository's Monitor workflow.
+
+name: App alerts
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: app-alerts
+  cancel-in-progress: false
+
+jobs:
+  crashes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Alert on new crash reports
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/app-alerts.sh

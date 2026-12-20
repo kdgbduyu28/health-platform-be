@@ -2311,6 +2311,57 @@ expect_err "…or write to it" \
   "$dtadmin insert into public.audit_log (clinic_id, table_name, row_id, action)
    values ('$DENTAL', 'patients', 'x', 'insert');"
 
+print "\n── Record views ───────────────────────────────────────────────"
+# Run from a DO block: a void function in a SELECT prints an empty line.
+quiet() { print -r -- "do \$q\$ begin perform $1; end \$q\$;" }
+lv() { quiet "public.log_record_view($1)" }
+expect_eq "opening a chart is logged with who, as what, and where" \
+  "begin; $doc $(lv "'$PT_MARIA'") reset role;
+   select actor_name || '|' || actor_role || '|' || source || '|' || clinic_id from public.record_views; rollback;" \
+  "Maria Santos|doctor|chart|$DENTAL"
+expect_eq "the same person reopening it within 15 minutes is one view" \
+  "begin; $doc $(lv "'$PT_MARIA'") $(lv "'$PT_MARIA', 'visit'") reset role;
+   select count(*) from public.record_views; rollback;" 1
+expect_eq "…and after that, another" \
+  "begin; $doc $(lv "'$PT_MARIA'") reset role;
+   update public.record_views set created_at = now() - interval '16 minutes';
+   $doc $(lv "'$PT_MARIA', 'visit'") reset role;
+   select count(*) from public.record_views; rollback;" 2
+expect_eq "two people opening it are two views" \
+  "begin; $doc $(lv "'$PT_MARIA'") $asst $(lv "'$PT_MARIA'") reset role;
+   select count(*) from public.record_views; rollback;" 2
+expect_eq "patients, other clinics' staff, unknown charts and odd sources log nothing, quietly" \
+  "begin; $juan $(lv "'$PT_JUAN'") $bright $(lv "'$PT_MARIA'") $doc $(lv "gen_random_uuid()") $(lv "'$PT_MARIA', 'x'") reset role;
+   select count(*) from public.record_views; rollback;" 0
+expect_err "signed-out visitors cannot call it" "$anon $(lv "'$PT_MARIA'")"
+expect_eq "admins read who viewed, with the patient's name" \
+  "begin; $doc $(lv "'$PT_MARIA'") $dtadmin select patient_name from public.record_view_entries; rollback;" "Maria Reyes"
+expect_eq "another clinic's admin, the desk, doctors and patients read none of it" \
+  "begin; $doc $(lv "'$PT_MARIA'")
+   $bright select count(*) from public.record_view_entries;
+   $asst select count(*) from public.record_view_entries;
+   $doc select count(*) from public.record_views;
+   $juan select count(*) from public.record_views; rollback;" $'0\n0\n0\n0'
+expect_err "nobody writes it directly" \
+  "$dtadmin insert into public.record_views (clinic_id, patient_id, actor_id, source)
+   values ('$DENTAL', '$PT_MARIA', '$DT_ADMIN_AUTH', 'chart');"
+expect_err "…or edits it" "$dtadmin update public.record_views set actor_name = 'x';"
+expect_err "…or deletes from it" "$dtadmin delete from public.record_views;"
+
+print "\n── Error alerts to the owner ──────────────────────────────────"
+CRASH="insert into private.client_errors (app, message) values ('admin', 'a'), ('admin', 'b'), ('patient', 'Maria Reyes');"
+expect_eq "new crash reports are counted by app, with no message" \
+  "begin; $(quiet "private.mark_error_alert((select max(id) from private.client_errors))") $CRASH
+   select (p->>'total') || '|' || (p->'apps') || '|' || (p::text like '%Reyes%') from private.pending_error_alert() p; rollback;" \
+  '3|{"admin": 2, "patient": 1}|false'
+expect_eq "once marked, they are not new again" \
+  "begin; $CRASH $(quiet "private.mark_error_alert((private.pending_error_alert()->>'through')::bigint)")
+   select private.pending_error_alert()->>'total'; rollback;" 0
+expect_eq "marking never goes backwards" \
+  "begin; $CRASH $(quiet "private.mark_error_alert((private.pending_error_alert()->>'through')::bigint)")
+   $(quiet "private.mark_error_alert(0)") select private.pending_error_alert()->>'total'; rollback;" 0
+expect_err "not even an admin can call them" "$dtadmin select private.pending_error_alert();"
+
 print "\n── Privacy Policy and Terms (RA 10173) ────────────────────────"
 PRIVACY_AUTH='aaaaaaaa-0000-0000-0000-00000000000a'
 SLOPPY_AUTH='aaaaaaaa-0000-0000-0000-00000000000b'
