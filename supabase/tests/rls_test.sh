@@ -2587,6 +2587,248 @@ expect_err_msg "another patient's admin cannot" \
    $bright select public.resolve_privacy_request((select id from public.privacy_requests where kind = 'delete'), 'done', null);
    rollback;" 'Only an admin'
 
+print "\n── Closing the day, receipts and discount IDs ─────────────────"
+TODAY_M="(now() at time zone 'Asia/Manila')::date"
+DAY="public.day_close('$DENTAL', $TODAY_M)"
+PAY_CASH="insert into public.payments (invoice_id,clinic_id,amount,method) values ($BILL,'$DENTAL',500,'cash');"
+expect_eq "the day: collected by method, no receipt yet, the bill still owing" \
+  "begin; $ISSUED $PAY_CASH
+   select (d->>'collected') || '/' || (d->'by_method'->'cash'->>'total') || '/' || (d->'by_method'->'cash'->>'count')
+          || '/' || (d->>'no_receipt_count') || '/' || (d->'unpaid_bills'->0->>'balance')
+     from $DAY d; rollback;" "500.00/500.00/1/1/1000.00"
+expect_eq "a voided payment leaves the total and is listed with who and why" \
+  "begin; $ISSUED $PAY_CASH $dtadmin
+   do \$\$ begin perform public.void_payment((select id from public.payments where invoice_id=$BILL), 'Wrong amount'); end \$\$;
+   select (d->>'collected') || '/' || (d->'voided_payments'->0->>'reason') || '/' || (d->'voided_payments'->0->>'voided_by')
+     from $DAY d; rollback;" "0/Wrong amount/D-Touch Admin"
+expect_eq "a visit seen today and never billed is listed; once billed it is not" \
+  "begin; $SCENE delete from public.appointments where clinic_id='$DENTAL' and id not in ('$A6');
+   update public.appointments set scheduled_at=now(), ends_at=now() + interval '30 minutes', status='completed' where id='$A6';
+   $asst select jsonb_array_length($DAY->'unbilled_visits');
+   reset role; insert into public.invoices (clinic_id,patient_id,appointment_id,status) values ('$DENTAL','$PT_JUAN','$A6','issued');
+   $asst select jsonb_array_length($DAY->'unbilled_visits'); rollback;" $'1\n0'
+expect_eq "a visit left open today is listed" \
+  "begin; $SCENE delete from public.appointments where clinic_id='$DENTAL' and id not in ('$A6');
+   update public.appointments set scheduled_at=now(), ends_at=now() + interval '30 minutes', status='arrived' where id='$A6';
+   $asst select $DAY->'open_visits'->0->>'patient_name'; rollback;" "Juan dela Cruz"
+expect_err_msg "a doctor does not close the day" "$doc select $DAY;" 'front desk and admins'
+expect_err_msg "…nor does another clinic's admin" "$bright select $DAY;" 'front desk and admins'
+expect_err "…nor anon" "$anon select $DAY;"
+expect_eq "the desk adds the receipt number afterwards" \
+  "begin; $ISSUED $PAY_CASH
+   do \$\$ begin perform public.set_payment_receipt((select id from public.payments where invoice_id=$BILL), ' 001234 '); end \$\$;
+   select receipt_number from public.payments where invoice_id=$BILL; rollback;" "001234"
+expect_dml "…but still cannot edit a payment" "$ISSUED $PAY_CASH" \
+  "update public.payments set receipt_number='9', amount=1 where invoice_id=$BILL returning id" 0
+expect_err_msg "a doctor cannot set a receipt number" \
+  "begin; $ISSUED $PAY_CASH $doc do \$\$ begin perform public.set_payment_receipt((select id from public.payments limit 1), '1'); end \$\$; rollback;" \
+  'not found'
+expect_eq "a senior's ID goes on a draft" \
+  "begin; $HERE_V $asst $MAKE_BILL
+   update public.invoices set discount_amount=300, discount_reason='Senior citizen', discount_id_number='SC-1001' where id=$BILL;
+   select discount_id_number || '/' || total from public.invoices where id=$BILL; rollback;" "SC-1001/1200.00"
+expect_err_msg "…and is locked once the bill is issued" \
+  "begin; $ISSUED update public.invoices set discount_id_number='X' where id=$BILL; rollback;" 'has been issued'
+
+print "\n── Recall list ────────────────────────────────────────────────"
+MARIA_OLD="$SCENE $MARIA_DONE update public.appointments set scheduled_at = now() - interval '8 months'
+   where patient_id='$PT_MARIA' and status='completed';"
+RL="public.recall_list('$DENTAL')"
+maria_rl() { print -r -- "select $1 from jsonb_array_elements($RL) p where p->'patient'->>'id'='$PT_MARIA';" }
+expect_eq "someone overdue is on the call list, with their name" \
+  "begin; $MARIA_OLD $asst $(maria_rl "(p->'patient'->'person'->>'full_name') || '/' || ((p->>'due_at')::timestamptz < now())") rollback;" \
+  "Maria Reyes/true"
+expect_eq "a service's own interval beats the clinic's" \
+  "begin; $MARIA_OLD update public.services set recall_months=24 where id=(select service_id from public.appointments where id='$A7');
+   $asst $(maria_rl "1") $(row maria "p->'flags' ? 'recall'") rollback;" "f"
+expect_eq "an earlier service's interval still counts after a later visit" \
+  "begin; $SCENE $MARIA_DONE
+   update public.services set recall_months=6 where id=(select service_id from public.appointments where id='$A7');
+   update public.appointments set scheduled_at=now() - interval '7 months' where id='$A7';
+   insert into public.appointments (id,clinic_id,patient_id,doctor_id,service_name,scheduled_at,ends_at,status)
+     values ('$V2','$DENTAL','$PT_MARIA','$DR_SANTOS','Filling', now() - interval '10 days', now() - interval '10 days' + interval '30 minutes','completed');
+   $asst $(maria_rl "(p->>'service_name') = (select service_name from public.appointments where id='$A7')") rollback;" "t"
+expect_eq "contacted: on the list with the note and who called" \
+  "begin; $MARIA_OLD $asst do \$\$ begin perform public.set_recall_followup('$PT_MARIA','contacted','Will call back'); end \$\$;
+   $(maria_rl "(p->>'note') || '/' || (p->>'contacted_by')") rollback;" "Will call back/front"
+expect_eq "dismissed: off the list, and no longer flagged" \
+  "begin; $MARIA_OLD $asst do \$\$ begin perform public.set_recall_followup('$PT_MARIA','dismissed'); end \$\$;
+   select count(*) from jsonb_array_elements($RL) p where p->'patient'->>'id'='$PT_MARIA';
+   $(row maria "p->'flags' ? 'recall'") rollback;" $'0\nf'
+expect_eq "…until it is cleared" \
+  "begin; $MARIA_OLD $asst do \$\$ begin perform public.set_recall_followup('$PT_MARIA','dismissed');
+     perform public.set_recall_followup('$PT_MARIA','clear'); end \$\$;
+   $(maria_rl "1") rollback;" 1
+expect_err_msg "a doctor does not work the list" "$doc select $RL;" 'front desk and admins'
+expect_err_msg "another clinic's admin cannot mark a recall" \
+  "$bright select public.set_recall_followup('$PT_MARIA','dismissed');" 'not found'
+expect_err "follow-ups are not readable directly" "$dtadmin select * from public.recall_followups;"
+
+print "\n── Archiving ──────────────────────────────────────────────────"
+ARCH="$SCENE $MARIA_DONE set local session_replication_role = origin;
+   $asst do \$\$ begin perform public.set_patient_archived('$PT_MARIA', true); end \$\$;"
+expect_eq "an archived patient leaves the list and its counts" \
+  "begin; $ARCH select (r->'counts'->>'all')::int - $DT_CHARTS || '/' || (r->'counts'->>'archived')
+     from public.search_patients('$DENTAL') r; rollback;" "-1/1"
+expect_eq "…and the filter finds them" \
+  "begin; $ARCH select r->'patients'->0->>'id' from public.search_patients('$DENTAL', null, 30, 0, '{archived}') r; rollback;" "$PT_MARIA"
+expect_eq "…and are not recalled" \
+  "begin; $MARIA_OLD update public.patients set archived_at=now() where id='$PT_MARIA';
+   $asst select count(*) from jsonb_array_elements($RL) p where p->'patient'->>'id'='$PT_MARIA'; rollback;" 0
+expect_eq "restoring brings them back" \
+  "begin; $ARCH do \$\$ begin perform public.set_patient_archived('$PT_MARIA', false); end \$\$;
+   select r->'counts'->>'all' from public.search_patients('$DENTAL') r; rollback;" "$DT_CHARTS"
+expect_eq "a new visit brings them back too" \
+  "begin; $ARCH insert into public.appointments (id,clinic_id,patient_id,doctor_id,service_id,service_name,scheduled_at,status)
+     values ('$V1','$DENTAL','$PT_MARIA','$DR_SANTOS',$ROOT_CANAL,'Root Canal',$(at 09:00),'confirmed');
+   select archived_at is null from public.patients where id='$PT_MARIA'; rollback;" "t"
+expect_err_msg "not with a visit coming up" \
+  "begin; $NEWV $asst select public.set_patient_archived('$PT_JUAN', true); rollback;" 'upcoming visit'
+expect_err_msg "a patient cannot archive a chart" "$juan select public.set_patient_archived('$PT_JUAN', true);" 'not found'
+expect_err_msg "nor can another clinic" "$bright select public.set_patient_archived('$PT_MARIA', true);" 'not found'
+
+print "\n── Possible duplicates ────────────────────────────────────────"
+MARIA_PHONE=$(trim "$(psql $CONN -c "select phone from public.persons where id='$PERSON_MARIA';")")
+expect_eq "the same number, however it is written" \
+  "begin; update public.persons set phone='0917-555-7788' where id='$PERSON_MARIA';
+   $asst select d->0->>'id' || '/' || (d->0->'reasons'->>0) from public.find_possible_duplicates('$DENTAL','Someone Else','+63 917 555 7788') d; rollback;" \
+  "$PT_MARIA/phone"
+expect_eq "the same name and birthday, whatever the case and spacing" \
+  "begin; update public.persons set date_of_birth='1990-01-02' where id='$PERSON_MARIA';
+   $asst select d->0->'reasons'->>0 from public.find_possible_duplicates('$DENTAL',' MARIA   reyes ','', '1990-01-02') d; rollback;" "birthday"
+expect_eq "the same name with another birthday is someone else" \
+  "begin; update public.persons set date_of_birth='1990-01-02' where id='$PERSON_MARIA';
+   $asst select jsonb_array_length(public.find_possible_duplicates('$DENTAL','Maria Reyes','', '1971-05-05')); rollback;" 0
+expect_eq "an archived chart still counts" \
+  "begin; $ARCH select jsonb_array_length(public.find_possible_duplicates('$DENTAL','Maria Reyes','$MARIA_PHONE')); rollback;" 1
+expect_eq "another clinic's staff find nothing here" \
+  "$bright select jsonb_array_length(public.find_possible_duplicates('$DENTAL','Maria Reyes','$MARIA_PHONE'));" 0
+expect_eq "nor does a patient, not even themself" \
+  "$juan select jsonb_array_length(public.find_possible_duplicates('$DENTAL','Juan dela Cruz',''));" 0
+
+print "\n── Signed notes ───────────────────────────────────────────────"
+SIGN="$doc do \$\$ begin perform public.sign_visit_note('$A7'); end \$\$;"
+ADDENDUM="insert into public.visit_note_addenda (appointment_id,clinic_id,body) values ('$A7','$DENTAL',' Called back: no pain. ');"
+expect_eq "a clinician signs; the note carries their name" \
+  "begin; $SIGN select signed_by_name || '/' || (signed_by='$DOC_AUTH') from public.visit_notes where appointment_id='$A7'; rollback;" \
+  "Maria Santos/true"
+expect_err_msg "a signed note cannot be edited" \
+  "begin; $SIGN update public.visit_notes set body='x' where appointment_id='$A7'; rollback;" 'signed'
+expect_err_msg "…not by the apps' upsert either" \
+  "begin; $SIGN insert into public.visit_notes (appointment_id,clinic_id,body) values ('$A7','$DENTAL','x')
+     on conflict (appointment_id) do update set body=excluded.body; rollback;" 'signed'
+expect_err_msg "…nor signed twice" "begin; $SIGN $SIGN rollback;" 'already signed'
+expect_err_msg "nobody signs by writing the column" \
+  "$doc update public.visit_notes set signed_at=now() where appointment_id='$A7';" 'with its button'
+expect_eq "an addendum is dated, named and tied to the patient" \
+  "begin; $SIGN $ADDENDUM select body || '/' || author_name || '/' || (patient_id='$PT_MARIA') from public.visit_note_addenda; rollback;" \
+  "Called back: no pain./Maria Santos/true"
+expect_err_msg "…and only goes on a signed note" "begin; $doc $ADDENDUM rollback;" 'Sign the note first'
+expect_err "…and cannot be edited" "begin; $SIGN $ADDENDUM update public.visit_note_addenda set body='x'; rollback;"
+expect_err "…or removed" "begin; $SIGN $ADDENDUM delete from public.visit_note_addenda; rollback;"
+expect_err_msg "the front desk cannot sign" "$asst select public.sign_visit_note('$A7');" 'not found'
+expect_eq "…or read addenda" "begin; $SIGN $ADDENDUM $asst select count(*) from public.visit_note_addenda; rollback;" 0
+expect_eq "…and nor can the patient's other clinic" "begin; $SIGN $ADDENDUM $bright select count(*) from public.visit_note_addenda; rollback;" 0
+expect_eq "the activity log has the addendum, under the patient" \
+  "begin; $SIGN $ADDENDUM reset role; select count(*) from public.audit_log where table_name='visit_note_addenda' and patient_id='$PT_MARIA'; rollback;" 1
+
+print "\n── The public patient form ────────────────────────────────────"
+# The last line signs the admin out: whoever sends the form next is nobody.
+LINK="$dtadmin do \$\$ begin perform public.set_intake_form_link('$DENTAL','on'); end \$\$; reset role;
+  set request.jwt.claim.sub = '';
+  update public.intake_form_links set code='FORMCODE' where clinic_id='$DENTAL';"
+SEND="public.submit_intake_form('dtouchdental','formcode', $ANA, $INTAKE)"
+SENT="$LINK $anon create temp table claim as select $SEND as c; reset role; grant select on claim to authenticated;"
+SUB="(select id from public.intake_submissions limit 1)"
+SIGN_UP="reset role; set request.jwt.claim.sub = ''; insert into auth.users (id,email,raw_user_meta_data)
+  select '7b000000-0000-0000-0000-000000000001','ana@mail.com', jsonb_build_object('full_name','Ana Cruz','intake_claim', c) from claim;"
+ana_user="set role authenticated; set request.jwt.claim.sub = '7b000000-0000-0000-0000-000000000001';"
+expect_eq "with the link off there is no form" "$anon select public.intake_form_info('dtouchdental','FORMCODE') is null;" t
+expect_eq "with it on, anyone with the code gets it" \
+  "begin; $LINK $anon select public.intake_form_info('dtouchdental','FORMCODE')->>'is_dental'; rollback;" "true"
+expect_eq "the wrong code gets nothing" \
+  "begin; $LINK $anon select public.intake_form_info('dtouchdental','OTHERONE') is null; rollback;" t
+expect_err_msg "a replaced code stops working" \
+  "begin; $LINK $dtadmin do \$\$ begin perform public.set_intake_form_link('$DENTAL','replace'); end \$\$; reset role;
+   $anon select $SEND; rollback;" 'no longer open'
+expect_err_msg "…as does a switched-off one" \
+  "begin; $LINK $dtadmin do \$\$ begin perform public.set_intake_form_link('$DENTAL','off'); end \$\$; reset role;
+   $anon select $SEND; rollback;" 'no longer open'
+expect_err_msg "the front desk cannot change the link" "$asst select public.set_intake_form_link('$DENTAL','on');" 'Only an admin'
+expect_eq "a sent form waits; no patient is added" \
+  "begin; $SENT select (select count(*) from public.patients where clinic_id='$DENTAL') - $DT_CHARTS || '/' || status || '/' || (person->>'full_name')
+     from public.intake_submissions; rollback;" "0/pending/ Ana Cruz "
+expect_eq "…and the front desk is told" \
+  "begin; $SENT select count(*) = $FRONT_DESK from public.notifications where kind='form_received'; rollback;" t
+expect_err "the sender cannot read forms back" "begin; $SENT $anon select count(*) from public.intake_submissions; rollback;"
+expect_eq "nor can a signed-in patient" "begin; $SENT $juan select count(*) from public.intake_submissions; rollback;" 0
+expect_eq "nor another clinic" "begin; $SENT $bright select count(id) from public.intake_submissions; rollback;" 0
+expect_err "the claim is not readable by staff" "begin; $SENT $asst select claim_hash from public.intake_submissions; rollback;"
+expect_err_msg "no consent, no form" \
+  "begin; $LINK $anon select public.submit_intake_form('dtouchdental','FORMCODE', $ANA, $INTAKE - 'consent'); rollback;" 'consent'
+expect_err_msg "a birthday that is not a date is refused" \
+  "begin; $LINK $anon select public.submit_intake_form('dtouchdental','FORMCODE', $ANA || '{\"date_of_birth\":\"soon\"}', $INTAKE); rollback;" 'could not be read'
+expect_eq "fields the form does not have are dropped" \
+  "begin; $LINK $anon do \$\$ begin perform public.submit_intake_form('dtouchdental','FORMCODE', $ANA || '{\"profile_id\":\"$JUAN_AUTH\"}', $INTAKE); end \$\$;
+   reset role; select person ? 'profile_id' from public.intake_submissions; rollback;" f
+expect_err_msg "a flood is stopped" \
+  "begin; $LINK $anon do \$\$ begin for i in 1..61 loop perform $SEND; end loop; end \$\$; rollback;" 'too many forms'
+expect_eq "added as new: a chart, the form on it, and no answers left behind" \
+  "begin; $SENT $asst create temp table t as select public.accept_intake_submission($SUB) as id; reset role;
+   select pe.full_name || '/' || i.source || '/' || s.status || '/' || (s.person is null) || '/' || (i.updated_by='$ASST_AUTH')
+     from t join public.patients pt on pt.id=t.id join public.persons pe on pe.id=pt.person_id
+     join public.patient_intakes i on i.patient_id=pt.id join public.intake_submissions s on s.patient_id=pt.id; rollback;" \
+  "Ana Cruz/qr_form/added/true/true"
+expect_err_msg "…once" \
+  "begin; $SENT $asst do \$\$ begin perform public.accept_intake_submission($SUB); perform public.accept_intake_submission($SUB); end \$\$; rollback;" 'already reviewed'
+expect_eq "on an existing chart: the name on file stays, no patient is added" \
+  "begin; $SENT $asst do \$\$ begin perform public.accept_intake_submission($SUB, '$PT_MARIA'); end \$\$; reset role;
+   select pe.full_name || '/' || pe.phone || '/' || (select count(*) - $DT_CHARTS from public.patients where clinic_id='$DENTAL')
+     from public.persons pe where id='$PERSON_MARIA'; rollback;" "Maria Reyes/0917 555 0101/0"
+expect_err_msg "not on another clinic's chart" \
+  "begin; $SENT $asst select public.accept_intake_submission($SUB, '$PT_MARIA_BRIGHT'); rollback;" 'not found'
+expect_err_msg "another clinic cannot review it" \
+  "begin; $SENT create temp table s on commit drop as select id from public.intake_submissions; grant select on s to authenticated;
+   $bright select public.accept_intake_submission((select id from s)); rollback;" 'not found'
+expect_err "nor anon" "$anon select public.accept_intake_submission('$PT_MARIA');"
+expect_eq "discarding deletes the answers" \
+  "begin; $SENT $asst do \$\$ begin perform public.discard_intake_submission($SUB); end \$\$; reset role;
+   select status || '/' || (person is null and intake is null) from public.intake_submissions; rollback;" "discarded/true"
+expect_eq "signing up right after ties the form to the account" \
+  "begin; $SENT $SIGN_UP $ana_user select public.my_waiting_forms()->0->>'clinic_name' is not null; rollback;" t
+expect_eq "…so once added, their records open in it" \
+  "begin; $SENT $SIGN_UP $asst do \$\$ begin perform public.accept_intake_submission($SUB); end \$\$;
+   reset role; $ana_user select count(*) from public.patients; rollback;" 1
+expect_eq "…even when the desk was quicker" \
+  "begin; $SENT $asst do \$\$ begin perform public.accept_intake_submission($SUB); end \$\$;
+   $SIGN_UP $ana_user select count(*) from public.patients; rollback;" 1
+expect_eq "an account NEVER gets into a chart that was already there" \
+  "begin; $SENT $SIGN_UP $asst do \$\$ begin perform public.accept_intake_submission($SUB, '$PT_MARIA'); end \$\$;
+   reset role; $ana_user select count(*) from public.patients; rollback;" 0
+expect_eq "…nor when it signs up after the form was put there" \
+  "begin; $SENT $asst do \$\$ begin perform public.accept_intake_submission($SUB, '$PT_MARIA'); end \$\$;
+   $SIGN_UP $ana_user select count(*) from public.patients; rollback;" 0
+expect_eq "a made-up claim changes nothing, and does not stop a sign-up" \
+  "begin; $SENT reset role; insert into auth.users (id,email,raw_user_meta_data)
+     select '7b000000-0000-0000-0000-000000000001','ana@mail.com',
+            jsonb_build_object('intake_claim', split_part(c, ':', 1) || ':' || repeat('0', 32)) from claim;
+   select (select count(*) from public.profiles where id='7b000000-0000-0000-0000-000000000001') || '/' || (profile_id is null)
+     from public.intake_submissions; rollback;" "1/true"
+expect_eq "sent while signed in, by someone who is a patient here: their own chart" \
+  "begin; $LINK $juan do \$\$ begin perform $SEND; end \$\$; reset role;
+   $asst select public.accept_intake_submission($SUB); rollback;" "$PT_JUAN"
+expect_eq "forms nobody reviewed go after 30 days" \
+  "begin; $SENT update public.intake_submissions set submitted_at = now() - interval '31 days';
+   select private.prune_intake_submissions(); rollback;" 1
+expect_eq "a drawn signature is kept with the form" \
+  "begin; $asst create temp table t as select public.register_patient('$DENTAL', $ANA, $INTAKE || '{\"signature\":\"M10 20L30 40\"}', 'front_desk_tablet') as id;
+   select signature from public.patient_intakes where patient_id=(select id from t); rollback;" "M10 20L30 40"
+expect_err "…and can only be a drawing" \
+  "begin; $asst select public.register_patient('$DENTAL', $ANA, $INTAKE || '{\"signature\":\"<script>\"}', 'front_desk_tablet'); rollback;"
+expect_eq "…which the activity log leaves out" \
+  "begin; $asst do \$\$ begin perform public.register_patient('$DENTAL', $ANA, $INTAKE || '{\"signature\":\"M10 20L30 40\"}', 'staff'); end \$\$;
+   reset role; select count(*) from public.audit_log where new_values ? 'signature'; rollback;" 0
+
 print "\n── RLS coverage ───────────────────────────────────────────────"
 expect_eq "no public table left without RLS" \
   "select count(*) from pg_tables t
